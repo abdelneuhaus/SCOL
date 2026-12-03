@@ -1,19 +1,21 @@
 FICHIERS = [
-    (r"data/261113_COS9/Beads/HIGH.tif", r"data/261113_COS9/Beads/HIGH.PT/locPALMTracer.txt"),
-    (r"data/261113_COS9/Beads/LOW.tif",  r"data/261113_COS9/Beads/LOW.PT/locPALMTracer.txt"),
+    (r"data/261201_POPC_lamelle/Beads/FOV1_HIGH.tif", r"data/261201_POPC_lamelle/Beads/FOV1_HIGH.PT/locPALMTracer.txt"),
+    (r"data/261201_POPC_lamelle/Beads/FOV1_LOW.tif",  r"data/261201_POPC_lamelle/Beads/FOV1_LOW.PT/locPALMTracer.txt"),
 ]
 
 ROI = 32               # côté (px) du carré effacé autour de chaque autre point
 PROTECT = 32           # côté (px) de la zone jamais modifiée autour du point scanné
 NCOL = 21              # nombre de pas par ligne du scan
 REMPLISSAGE = "bruit"  # "moyenne" = moyenne du fond ; "bruit" = moyenne + bruit de même écart-type
-FIGURE_CONTROLE = True   # False pour ne pas écrire le .png de contrôle
+FIGURE_CONTROLE = False  # True pour écrire aussi le .png de contrôle
 
 # Réglages avancés (normalement inutile d'y toucher)
 DEPART = None          # (x, y) du point scanné en frame 1 ; None = automatique (coin bas-gauche)
 SEUIL_CARTE = 3.0      # bille non détectée dans une frame : effacée si signal > SEUIL_CARTE sigma (0 = toujours)
 MIN_DETS = 2           # nb mini de détections pour qu'une bille entre dans la carte
 # =============================================================================
+# Sortie : <pile>_MIP.tif = projection d'intensité maximale de la pile nettoyée
+# (la pile nettoyée n'est plus écrite ni gardée en mémoire).
 
 import os
 
@@ -43,10 +45,34 @@ def decalage_vote(a, b, r=1.5):
     if len(a) == 0 or len(b) == 0:
         return np.array([np.nan, np.nan]), 0
     d = (b[None, :, :] - a[:, None, :]).reshape(-1, 2)
-    t = cKDTree(d)
-    cnt = np.array([len(t.query_ball_point(v, r)) for v in d])
+    # nombre de voisins de chaque vecteur, compté en un seul appel (au lieu d'une boucle Python)
+    cnt = cKDTree(d).query_ball_point(d, r, return_length=True, workers=-1)
     best = d[cnt == cnt.max()]
     return np.median(best, 0), int(cnt.max())
+
+
+# ----------------------------------------------------------------------------
+# Regroupement de points proches
+# ----------------------------------------------------------------------------
+def moyennes_groupes(S, lab, n):
+    """Position moyenne de chaque groupe, sans boucle sur les groupes."""
+    cnt = np.bincount(lab, minlength=n)
+    return (np.column_stack([np.bincount(lab, S[:, 0], n), np.bincount(lab, S[:, 1], n)])
+            / np.maximum(cnt, 1)[:, None])
+
+
+def grouper(S, ordre, r):
+    """Regroupe les points à moins de r px, en partant des points pris dans l'ordre `ordre`."""
+    tree = cKDTree(S)
+    lab = -np.ones(len(S), int)
+    n = 0
+    for i in ordre:
+        if lab[i] >= 0:
+            continue
+        nb = [j for j in tree.query_ball_point(S[i], r) if lab[j] < 0]
+        lab[nb] = n
+        n += 1
+    return lab, n
 
 
 # ----------------------------------------------------------------------------
@@ -55,18 +81,9 @@ def decalage_vote(a, b, r=1.5):
 def construire_carte(df, off, planes_ok, r=3.0):
     d = df[df.plane.isin(planes_ok)]
     S = d[["x", "y"]].values - off[d.plane.values - 1]
-    order = np.argsort(-d.I.values)
-    tree = cKDTree(S)
-    lab = -np.ones(len(S), int)
-    n = 0
-    for i in order:
-        if lab[i] >= 0:
-            continue
-        nb = [j for j in tree.query_ball_point(S[i], r) if lab[j] < 0]
-        lab[nb] = n
-        n += 1
+    lab, n = grouper(S, np.argsort(-d.I.values), r)
     cnt = np.bincount(lab, minlength=n)
-    pos = np.array([S[lab == c].mean(0) for c in range(n)]) if n else np.zeros((0, 2))
+    pos = moyennes_groupes(S, lab, n) if n else np.zeros((0, 2))
     return pos, cnt
 
 
@@ -190,12 +207,18 @@ def points_a_effacer(df, traj, carte, cnt, W, H, roi, min_dets=2, r_self=3.0):
                     pts.append((x, y, "detection"))
         q = carte_ok + off[p - 1]
         inside = (q[:, 0] > -half) & (q[:, 0] < W - 1 + half) & (q[:, 1] > -half) & (q[:, 1] < H - 1 + half)
-        for x, y in q[inside]:
-            if np.hypot(x - pos[p - 1, 0], y - pos[p - 1, 1]) < r_self:
+        q = q[inside]
+        q = q[np.hypot(q[:, 0] - pos[p - 1, 0], q[:, 1] - pos[p - 1, 1]) >= r_self]
+        if pts and len(q):
+            # déjà détecté dans cette frame (arbre de recherche au lieu d'une boucle)
+            dd, _ = cKDTree(np.array([(a, b) for a, b, _ in pts])).query(q)
+            q = q[dd >= 3.0]
+        garde = []
+        for x, y in q:  # deux billes de la carte à moins de 3 px : une seule est gardée
+            if garde and np.min(np.hypot(*(np.array(garde) - (x, y)).T)) < 3.0:
                 continue
-            if pts and np.min(np.hypot(*(np.array([(a, b) for a, b, _ in pts]) - (x, y)).T)) < 3.0:
-                continue  # déjà détecté dans cette frame
-            pts.append((x, y, "carte"))
+            garde.append((x, y))
+        pts += [(x, y, "carte") for x, y in garde]
         for x, y, s in pts:
             rows.append((p, x, y, s))
     return pd.DataFrame(rows, columns=["plane", "x", "y", "source"])
@@ -303,17 +326,9 @@ def billes_image(stack, traj, mauvaises=None, seuil=6.0, min_frames=3, marge=3):
     P = np.array(pts, float)
     pics = pd.DataFrame({"plane": P[:, 2].astype(int), "x": P[:, 3], "y": P[:, 4], "snr": P[:, 5]})
     S = P[:, :2]
-    tree = cKDTree(S)
-    lab = -np.ones(len(S), int)
-    n = 0
-    for i in range(len(S)):
-        if lab[i] >= 0:
-            continue
-        nb = [j for j in tree.query_ball_point(S[i], 3.0) if lab[j] < 0]
-        lab[nb] = n
-        n += 1
+    lab, n = grouper(S, range(len(S)), 3.0)
     cnt = np.bincount(lab, minlength=n)
-    carte_img = np.array([S[lab == c].mean(0) for c in range(n) if cnt[c] >= min_frames]).reshape(-1, 2)
+    carte_img = moyennes_groupes(S, lab, n)[cnt >= min_frames].reshape(-1, 2)
     return carte_img, pics
 
 
@@ -357,9 +372,15 @@ def verifier_alignement(stack, df, nframes=30):
             np.median(np.array(dec), 0) if dec else np.array([np.nan, np.nan]))
 
 
-def nettoyer(stack, traj, eff, roi, protect, fill="moyenne", seuil_carte=3.0, mauvaises=None, seed=0):
+def nettoyer(stack, traj, eff, roi, protect, fill="moyenne", seuil_carte=3.0, mauvaises=None, seed=0,
+             ecrire=True, garder=()):
+    """
+    ecrire=False : premier passage, ne calcule que les drapeaux `efface` (rien n'est écrit).
+    ecrire=True  : efface les ROI frame par frame et renvoie la MIP de la pile nettoyée ;
+                   `garder` = frames nettoyées à conserver (figure de contrôle).
+    Renvoie (mip, info, efface, frames_gardees).
+    """
     N, H, W = stack.shape
-    out = stack.copy()
     rng = np.random.default_rng(seed)
     info = np.zeros((N, 3))
     dtype = stack.dtype
@@ -369,13 +390,17 @@ def nettoyer(stack, traj, eff, roi, protect, fill="moyenne", seuil_carte=3.0, ma
         mauvaises = np.zeros(H, bool)
     lignes_ok = ~mauvaises
     groupes = {p: g.index.values for p, g in eff.groupby("plane")}
+    pts_all = eff[["x", "y"]].values
+    src_all = eff["source"].values
+    mip = None
+    gardees = {}
     for p in range(1, N + 1):
         f = stack[p - 1].astype(np.float64)
         cx, cy = traj.x.values[p - 1], traj.y.values[p - 1]
         prot = masque_carres((H, W), [(cx, cy)], protect)
         idx = groupes.get(p, np.zeros(0, int))
-        pts = eff.loc[idx, ["x", "y"]].values
-        src = eff.loc[idx, "source"].values
+        pts = pts_all[idx]
+        src = src_all[idx]
         # fond = moyenne hors de toutes les ROI (y compris billes de la carte)
         tout = masque_carres((H, W), pts, roi) | prot | masque_carres((H, W), [(cx, cy)], roi)
         fond = f[~tout & lignes_ok[:, None]]
@@ -387,6 +412,8 @@ def nettoyer(stack, traj, eff, roi, protect, fill="moyenne", seuil_carte=3.0, ma
             for j, (x, y) in enumerate(pts):
                 if src[j] == "carte" and not signal_present(f, x, y, bg, sd, seuil_carte, lignes_ok=lignes_ok):
                     efface[idx[j]] = False
+        if not ecrire:
+            continue
         m_eff = masque_carres((H, W), pts[efface[idx]], roi)
         zone = m_eff & ~prot          # on n'empiète jamais sur le point scanné
         if fill == "bruit":
@@ -395,22 +422,22 @@ def nettoyer(stack, traj, eff, roi, protect, fill="moyenne", seuil_carte=3.0, ma
             val = np.full(zone.sum(), bg)
         if lim is not None:
             val = np.clip(np.rint(val), lim.min, lim.max)
-        out[p - 1][zone] = val.astype(dtype)
+        fr = stack[p - 1].copy()
+        fr[zone] = val.astype(dtype)
+        mip = fr if mip is None else np.maximum(mip, fr)
+        if p in garder:
+            gardees[p] = fr
         info[p - 1] = (bg, sd, (m_eff & prot).sum())
-    return out, info, efface
+    return mip, info, efface, gardees
 
 
 # ----------------------------------------------------------------------------
 # Figure de contrôle
 # ----------------------------------------------------------------------------
-def figure_controle(path_png, traj, eff, W, H, roi, protect, stack=None, out=None, titre="", fill="moyenne"):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.patches import Rectangle
-
+def choisir_exemples(traj, eff):
+    """Frames montrées dans la figure : la 1re, celle du milieu, et celle où un autre point
+    passe le plus près du point scanné (pour vérifier qu'on n'empiète pas)."""
     N = len(traj)
-    # frame où un autre point passe le plus près du point scanné (pour vérifier qu'on n'empiète pas)
     m = eff.merge(traj[["plane", "x", "y"]], on="plane", suffixes=("", "_s"))
     p_proche, d_proche = None, None
     if len(m):
@@ -418,11 +445,23 @@ def figure_controle(path_png, traj, eff, W, H, roi, protect, stack=None, out=Non
         k = int(np.argmin(dist.values))
         p_proche, d_proche = int(m.plane.values[k]), float(dist.values[k])
     exemples = [1, (N // 2) + 1] + ([p_proche] if p_proche else [])
+    return exemples, p_proche, d_proche
+
+
+def figure_controle(path_png, traj, eff, W, H, roi, protect, stack=None, nettoyees=None, mip=None,
+                    titre="", fill="moyenne"):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+
+    exemples, p_proche, d_proche = choisir_exemples(traj, eff)
     if stack is None:
         fig, ax0 = plt.subplots(1, 1, figsize=(6.5, 6.3))
     else:
-        fig = plt.figure(figsize=(17, 9.4))
-        gs = fig.add_gridspec(2, 1 + len(exemples), width_ratios=[1.15] + [1] * len(exemples))
+        fig = plt.figure(figsize=(17 + 3.5 * (mip is not None), 9.4))
+        ncols = 1 + len(exemples) + (mip is not None)
+        gs = fig.add_gridspec(2, ncols, width_ratios=[1.15] + [1] * (ncols - 1))
         ax0 = fig.add_subplot(gs[:, 0])
     d = traj.detecte.values
     ax0.plot(traj.x, traj.y, "-", color="0.75", lw=0.6, zorder=1)
@@ -442,11 +481,10 @@ def figure_controle(path_png, traj, eff, W, H, roi, protect, stack=None, out=Non
         for j, p in enumerate(exemples):
             zoom = (p == p_proche and j == len(exemples) - 1)
             cx, cy = traj.x.values[p - 1], traj.y.values[p - 1]
-            for i, (img, lab) in enumerate([(stack, "brute"), (out, "nettoyée")]):
+            for i, (fr, lab) in enumerate([(stack[p - 1], "brute"), (nettoyees[p], "nettoyée")]):
                 ax = fig.add_subplot(gs[i, 1 + j])
-                fr = img[p - 1].astype(float)
                 lo, hi = np.percentile(stack[p - 1], [1, 99.8])
-                ax.imshow(fr, cmap="gray", vmin=lo, vmax=hi, interpolation="nearest")
+                ax.imshow(fr.astype(float), cmap="gray", vmin=lo, vmax=hi, interpolation="nearest")
                 ax.add_patch(Rectangle((cx - protect / 2, cy - protect / 2), protect, protect,
                                        fill=False, ec="lime", lw=1.2))
                 if i == 0:
@@ -462,6 +500,12 @@ def figure_controle(path_png, traj, eff, W, H, roi, protect, stack=None, out=Non
                     ax.set_xlim(-0.5, W - 0.5); ax.set_ylim(H - 0.5, -0.5)
                 ax.set_title(t, fontsize=9)
                 ax.set_xticks([]); ax.set_yticks([])
+        if mip is not None:
+            ax = fig.add_subplot(gs[:, -1])
+            lo, hi = np.percentile(mip, [1, 99.9])
+            ax.imshow(mip.astype(float), cmap="gray", vmin=lo, vmax=hi, interpolation="nearest")
+            ax.set_title("MIP de la pile nettoyée", fontsize=9)
+            ax.set_xticks([]); ax.set_yticks([])
         fig.text(0.6, 0.01, "vert : zone protégée du point scanné   —   rouge : ROI effacées "
                  f"(côté {roi:g} px), remplies par la moyenne du fond de la frame"
                  + (" + bruit" if fill == "bruit" else ""),
@@ -469,7 +513,6 @@ def figure_controle(path_png, traj, eff, W, H, roi, protect, stack=None, out=Non
     fig.tight_layout(rect=(0, 0.03, 1, 1))
     fig.savefig(path_png, dpi=110)
     plt.close(fig)
-
 
 
 # ----------------------------------------------------------------------------
@@ -488,7 +531,6 @@ def traiter(tif, loc):
         tags = tf.pages[0].tags
         xres = tags["XResolution"].value if "XResolution" in tags else None
         unit_res = tags["ResolutionUnit"].value if "ResolutionUnit" in tags else None
-        axes = tf.series[0].axes
     stack = np.squeeze(stack)
     if stack.ndim == 2:
         stack = stack[None]
@@ -524,14 +566,19 @@ def traiter(tif, loc):
     print(f"  billes faibles ajoutées par détection sur l'image : {len(supp)}")
     eff = points_a_effacer(df, traj, carte, cnt, W, H, ROI, MIN_DETS)
     # 1) on ne garde que les billes de la carte qui ont réellement du signal dans la frame
-    _, _, garde = nettoyer(stack, traj, eff, ROI, PROTECT, REMPLISSAGE, SEUIL_CARTE, mauvaises)
+    #    (premier passage sans rien écrire)
+    _, _, garde, _ = nettoyer(stack, traj, eff, ROI, PROTECT, REMPLISSAGE, SEUIL_CARTE, mauvaises,
+                              ecrire=False)
     eff = eff[garde].reset_index(drop=True)
     # 2) points transitoires, hors des carrés déjà effacés
     trans = transitoires(pics, eff, traj, ROI, PROTECT)
     print(f"  points transitoires (visibles dans une seule frame) : {len(trans)}")
     eff = pd.concat([eff, trans], ignore_index=True).sort_values("plane", kind="stable").reset_index(drop=True)
-    # 3) effacement
-    out, info, _ = nettoyer(stack, traj, eff, ROI, PROTECT, REMPLISSAGE, 0, mauvaises)
+    eff = eff.astype({"plane": int, "x": float, "y": float})   # concat avec un tableau vide -> type objet
+    # 3) effacement, frame par frame, et MIP de la pile nettoyée
+    exemples = choisir_exemples(traj, eff)[0] if FIGURE_CONTROLE else []
+    mip, info, _, nettoyees = nettoyer(stack, traj, eff, ROI, PROTECT, REMPLISSAGE, 0, mauvaises,
+                                       garder=set(exemples))
     print(f"  ROI effacées : {len(eff)} (dont {(eff.source != 'detection').sum()} points non détectés "
           f"par PALMTracer dans la frame)")
     print(f"  fond moyen par frame : {info[:, 0].min():.1f} – {info[:, 0].max():.1f}")
@@ -540,18 +587,18 @@ def traiter(tif, loc):
         print(f"  {n_chev} frame(s) où un autre point touche la zone protégée (non effacée à cet endroit)")
 
     base = os.path.splitext(tif)[0]
-    dst = base + "_nettoye.tif"
+    dst = base + "_MIP.tif"
     kw = {}
     if xres is not None and unit_res is not None and int(unit_res) != 1:
         kw["resolution"] = (xres, xres)
-    md = {k: v for k, v in ij.items() if k in ("unit", "spacing", "finterval")}
-    md["axes"] = axes if axes in ("ZYX", "TYX") else "ZYX"
-    tifffile.imwrite(dst, out, imagej=True, metadata=md, **kw)
+    md = {k: v for k, v in ij.items() if k == "unit"}
+    md["axes"] = "YX"
+    tifffile.imwrite(dst, mip, imagej=True, metadata=md, **kw)
     print(f"  -> {dst}")
 
     if FIGURE_CONTROLE:
         png = base + "_controle.png"
-        figure_controle(png, traj, eff, W, H, ROI, PROTECT, stack, out,
+        figure_controle(png, traj, eff, W, H, ROI, PROTECT, stack, nettoyees, mip,
                         titre=os.path.basename(tif) + "  /  " + os.path.basename(loc), fill=REMPLISSAGE)
         print(f"  -> {png}")
 

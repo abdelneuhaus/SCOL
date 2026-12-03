@@ -11,6 +11,8 @@ from csbdeep.models import Config, CARE
 from csbdeep.io import load_training_data
 from csbdeep.utils import axes_dict, plot_history
 
+from care.wavelet_loss import loss_wavelet_auto
+
 
 
 def _git_info():
@@ -55,7 +57,8 @@ def do_training(kernel_size:int=5, unet_depth:int=2, unet_first_layer:int=64, tr
         data_care (str): path to NPZ file (training data).
         data_val (str): path to NPZ file (validation data, split by do_data_processing).
         save_in (str): path to save the trained model.
-        loss_choice (str): loss function. Only 'MAE' (CSBDeep standard) for now.
+        loss_choice (str): 'MAE' (CSBDeep standard) or 'Wavelet' (MAE + MAE on the 2nd wavelet plane,
+            normalized by the noise of the HIGH, see wavelet_loss.py).
         seed (int): random seed (weights initialisation and batch order).
         dataset_dir (str, optional): "Training" folder; its dataset_info.json is copied into run_info.json.
     Returns:
@@ -90,8 +93,12 @@ def do_training(kernel_size:int=5, unet_depth:int=2, unet_first_layer:int=64, tr
 
     model.prepare_for_training()
 
-    assert loss_choice == 'MAE', f"Unknown loss: {loss_choice}"
-    print("Using MAE loss (CSBDeep standard).")
+    assert loss_choice in ('MAE', 'Wavelet'), f"Unknown loss: {loss_choice}"
+    if loss_choice == 'Wavelet':
+        model.keras_model.compile(optimizer=model.keras_model.optimizer, loss=loss_wavelet_auto(Y), metrics=['mse', 'mae'])
+        print("Using the wavelet loss (MAE + MAE on the 2nd wavelet plane, in units of the HIGH noise).")
+    else:
+        print("Using MAE loss (CSBDeep standard).")
 
     # traceability: what produced this model
     info_path = Path(dataset_dir) / 'dataset_info.json' if dataset_dir else None

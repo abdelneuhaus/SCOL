@@ -14,12 +14,14 @@ from aydin.restoration.denoise.noise2selffgr import Noise2SelfFGR
 
 
 # Basic Noise2Self using the “Feature Generation & Regression” approach-based restoration
-noisy_image = tiff.imread("data/261113_COS9/FOV1_LOW_crop.tif")
+noisy_image = tiff.imread("data/AutoCalib_LOW.tif")
 print("Image shape:", noisy_image.shape)
 debut = time.time()
 n2s = Noise2SelfFGR()
+print("training")
 n2s.train(noisy_image)
+print("denoising‡")
 denoised_image = n2s.denoise(noisy_image)
 end = time.time()
 print(f"Restoration took {(end-debut)/60} minutes")
-tiff.imwrite("data/261113_COS9/FOV1_LOW_crop_n2s.tif", denoised_image.astype("float16"))
+tiff.imwrite("data/AutoCalib_LOW_n2s.tif", denoised_image.astype("float16"))
